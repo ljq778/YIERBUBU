@@ -21,6 +21,10 @@ on:
         description: 'Optional: override Rust target triple (leave empty to derive from arch)'
         type: string
         required: false
+      runner:
+        description: 'Runner label (macos-latest = arm64 host; macos-15-intel / macos-13 = x86_64 host, cross-compiles)'
+        type: string
+        default: macos-latest
 
 permissions:
   contents: read
@@ -32,7 +36,7 @@ concurrency:
 jobs:
   build:
     name: Build macOS ${{ inputs.arch }} installer
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner }}
 
     steps:
       - name: Checkout repository
@@ -179,7 +183,7 @@ jobs:
             echo ""
             echo "- Rust target: \`${TARGET}\`"
             echo "- App version: \`${VERSION}\`"
-            echo "- Runner: \`macos-latest\` ($(uname -m))"
+            echo "- Runner: \`${{ inputs.runner }}\` ($(uname -m))"
             echo ""
             if [[ -d release-assets ]]; then
               echo "| File | Size |"
