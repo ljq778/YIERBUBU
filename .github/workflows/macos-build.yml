@@ -1,0 +1,199 @@
+name: macOS Build (on-demand)
+
+# Manually triggered build that produces a macOS installer for ONE chosen
+# architecture (default: arm64 / Apple Silicon), instead of the universal
+# (arm64 + x86_64) package produced by release.yml.
+#
+# Usage: Actions -> "macOS Build (on-demand)" -> Run workflow -> pick arch.
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: 'Target architecture (arm64 = Apple Silicon, x64 = Intel, universal = both)'
+        type: choice
+        options:
+          - arm64
+          - x64
+          - universal
+        default: arm64
+      tauri_target:
+        description: 'Optional: override Rust target triple (leave empty to derive from arch)'
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-build-${{ github.ref }}-${{ inputs.arch }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build macOS ${{ inputs.arch }} installer
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable and Apple targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Resolve target triple and expected arch slices
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          arch="${{ inputs.arch }}"
+          override="${{ inputs.tauri_target }}"
+
+          if [[ -n "${override}" ]]; then
+            target="${override}"
+          else
+            case "${arch}" in
+              arm64)     target="aarch64-apple-darwin" ;;
+              x64)       target="x86_64-apple-darwin" ;;
+              universal) target="universal-apple-darwin" ;;
+              *) echo "::error::Unknown arch '${arch}'"; exit 1 ;;
+            esac
+          fi
+
+          case "${target}" in
+            aarch64-apple-darwin)  expected="arm64" ;;
+            x86_64-apple-darwin)   expected="x86_64" ;;
+            universal-apple-darwin) expected="arm64 x86_64" ;;
+            *) expected="" ;;
+          esac
+
+          echo "target=${target}" >> "$GITHUB_OUTPUT"
+          echo "expected=${expected}" >> "$GITHUB_OUTPUT"
+          echo "Resolved target=${target} expected='${expected}'"
+
+      - name: Read app version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "YIERBUBU version: ${version}"
+
+      - name: Build app + DMG bundle
+        shell: bash
+        env:
+          TARGET: ${{ steps.resolve.outputs.target }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          args=(build --target "${TARGET}" --bundles app,dmg)
+          if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
+            args+=(--config src-tauri/tauri.updater.conf.json)
+          fi
+          npm run tauri:build -- "${args[@]}"
+
+      - name: Verify binary architecture
+        shell: bash
+        env:
+          TARGET: ${{ steps.resolve.outputs.target }}
+          EXPECTED: ${{ steps.resolve.outputs.expected }}
+        run: |
+          set -euo pipefail
+          binary="src-tauri/target/${TARGET}/release/bundle/macos/YIERBUBU.app/Contents/MacOS/yierbubu"
+          if [[ ! -f "${binary}" ]]; then
+            echo "::error::Built binary not found at ${binary}"
+            find "src-tauri/target/${TARGET}/release/bundle" -maxdepth 3 -print || true
+            exit 1
+          fi
+          archs="$(lipo -archs "${binary}")"
+          echo "Built binary: ${binary} -> ${archs}"
+          for arch in ${EXPECTED}; do
+            if ! grep -qw "${arch}" <<<"${archs}"; then
+              echo "::error::Binary is missing expected slice '${arch}' (got: ${archs})"
+              exit 1
+            fi
+          done
+          echo "Architecture check passed."
+
+      - name: Collect DMG, updater tarball and checksum
+        shell: bash
+        env:
+          TARGET: ${{ steps.resolve.outputs.target }}
+          VERSION: ${{ steps.version.outputs.version }}
+          ARCH: ${{ inputs.arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+
+          dmg_path="$(find "src-tauri/target/${TARGET}/release/bundle/dmg" -type f -name '*.dmg' | head -n 1)"
+          if [[ -z "${dmg_path}" ]]; then
+            echo "::error::No DMG produced under bundle/dmg"
+            exit 1
+          fi
+
+          dmg_name="YIERBUBU_${VERSION}_${ARCH}.dmg"
+          cp "${dmg_path}" "release-assets/${dmg_name}"
+          echo "DMG: ${dmg_name} ($(du -h "release-assets/${dmg_name}" | cut -f1))"
+
+          # Optional updater artifact (only exists when the signing key is configured).
+          tarball="$(find "src-tauri/target/${TARGET}/release/bundle/macos" -type f -name '*.app.tar.gz' | head -n 1 || true)"
+          if [[ -n "${tarball:-}" ]]; then
+            cp "${tarball}" "release-assets/${dmg_name%.dmg}.app.tar.gz"
+            [[ -f "${tarball}.sig" ]] && cp "${tarball}.sig" "release-assets/${dmg_name%.dmg}.app.tar.gz.sig"
+          fi
+
+          (
+            cd release-assets
+            shasum -a 256 ./*.dmg > "SHA256SUMS-macos-${ARCH}.txt"
+          )
+          ls -lh release-assets
+
+      - name: Job summary
+        if: always()
+        shell: bash
+        env:
+          ARCH: ${{ inputs.arch }}
+          TARGET: ${{ steps.resolve.outputs.target }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          {
+            echo "### macOS build (${ARCH})"
+            echo ""
+            echo "- Rust target: \`${TARGET}\`"
+            echo "- App version: \`${VERSION}\`"
+            echo "- Runner: \`macos-latest\` ($(uname -m))"
+            echo ""
+            if [[ -d release-assets ]]; then
+              echo "| File | Size |"
+              echo "| --- | --- |"
+              for f in release-assets/*; do
+                [[ -f "$f" ]] && echo "| $(basename "$f") | $(du -h "$f" | cut -f1) |"
+              done
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yierbubu-macos-${{ inputs.arch }}-dmg
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 30
