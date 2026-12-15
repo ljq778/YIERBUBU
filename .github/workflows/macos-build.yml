@@ -30,7 +30,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: macos-build-${{ github.ref }}-${{ inputs.arch }}
+  group: macos-build-${{ github.ref }}-${{ inputs.arch }}-${{ inputs.runner }}
   cancel-in-progress: true
 
 jobs:
